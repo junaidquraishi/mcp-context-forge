@@ -15423,6 +15423,89 @@ async def test_auth_jwt_uses_cached_auth_context_and_cached_teams(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_auth_jwt_session_uuid_sub_resolves_email_before_user_lookup(monkeypatch):
+    """Session JWTs with UUID sub and no email claim resolve to DB email before MCP auth lookup."""
+    # First-Party
+    from mcpgateway.transports.streamablehttp_transport import _StreamableHttpAuthHandler, user_context_var
+
+    user_id = "550e8400-e29b-41d4-a716-446655440000"
+    resolved_email = "uuid-user@example.com"
+    jwt_payload = {
+        "sub": user_id,
+        "is_admin": False,
+        "token_use": "session",
+    }
+    user_record = SimpleNamespace(
+        email=resolved_email,
+        password_hash="hash",
+        full_name="UUID User",
+        is_admin=False,
+        is_active=True,
+        auth_provider="local",
+        password_change_required=False,
+        email_verified_at=None,
+        created_at=None,
+        updated_at=None,
+    )
+    get_email_by_id = MagicMock(return_value=resolved_email)
+    get_user_by_email = MagicMock(side_effect=lambda email: user_record if email == resolved_email else None)
+    resolve_session_teams = AsyncMock(return_value=["team-a"])
+
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.verify_credentials", AsyncMock(return_value=jwt_payload))
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.settings.auth_cache_enabled", False)
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.settings.auth_cache_batch_queries", False)
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.settings.require_user_in_db", True)
+    monkeypatch.setattr("mcpgateway.auth._check_token_revoked_sync", MagicMock(return_value=False))
+    monkeypatch.setattr("mcpgateway.auth._get_email_by_id_sync", get_email_by_id)
+    monkeypatch.setattr("mcpgateway.auth._get_user_by_email_sync", get_user_by_email)
+    monkeypatch.setattr("mcpgateway.auth.resolve_session_teams", resolve_session_teams)
+    monkeypatch.setattr("mcpgateway.auth.resolve_trace_team_name", AsyncMock(return_value=None))
+
+    handler = _StreamableHttpAuthHandler(scope={"type": "http", "headers": []}, receive=AsyncMock(), send=AsyncMock())
+
+    result = await handler._auth_jwt(token="fake-token")
+
+    assert result is True
+    get_email_by_id.assert_called_once_with(user_id)
+    get_user_by_email.assert_called_once_with(resolved_email)
+    assert resolve_session_teams.await_args.args[1] == resolved_email
+    ctx = user_context_var.get()
+    assert ctx["email"] == resolved_email
+    assert ctx["teams"] == ["team-a"]
+
+
+@pytest.mark.asyncio
+async def test_auth_jwt_session_unknown_uuid_sub_still_requires_db_user(monkeypatch):
+    """Unresolved UUID sub remains deny-by-default when MCP auth requires a DB user."""
+    # First-Party
+    from mcpgateway.transports.streamablehttp_transport import _StreamableHttpAuthHandler
+
+    user_id = "550e8400-e29b-41d4-a716-446655440000"
+    jwt_payload = {
+        "sub": user_id,
+        "is_admin": False,
+        "token_use": "session",
+    }
+    send_error = AsyncMock(return_value=False)
+
+    monkeypatch.setattr(_StreamableHttpAuthHandler, "_send_error", send_error)
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.verify_credentials", AsyncMock(return_value=jwt_payload))
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.settings.auth_cache_enabled", False)
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.settings.auth_cache_batch_queries", False)
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.settings.require_user_in_db", True)
+    monkeypatch.setattr("mcpgateway.auth._check_token_revoked_sync", MagicMock(return_value=False))
+    monkeypatch.setattr("mcpgateway.auth._get_email_by_id_sync", MagicMock(return_value=None))
+    monkeypatch.setattr("mcpgateway.auth._get_user_by_email_sync", MagicMock(return_value=None))
+
+    handler = _StreamableHttpAuthHandler(scope={"type": "http", "headers": []}, receive=AsyncMock(), send=AsyncMock())
+
+    result = await handler._auth_jwt(token="fake-token")
+
+    assert result is False
+    send_error.assert_awaited_once_with(detail="User not found in database", headers={"WWW-Authenticate": "Bearer"})
+
+
+@pytest.mark.asyncio
 async def test_auth_jwt_falls_back_after_cache_errors_and_tolerates_cache_set_failure(monkeypatch):
     """Fallback auth flow should survive cache lookup/set failures and revocation-check exceptions."""
     # First-Party

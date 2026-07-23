@@ -40,7 +40,7 @@ from enum import Enum
 import re
 from typing import Any, assert_never, AsyncGenerator, ContextManager, Dict, Iterable, List, Optional, Pattern, Tuple, Union
 from urllib.parse import urlsplit, urlunsplit
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 # Third-Party
 import anyio
@@ -2218,7 +2218,7 @@ async def _normalize_jwt_payload(payload: dict[str, Any]) -> dict[str, Any]:
     Returns:
         Canonical user context dict with keys email, teams, is_admin, is_authenticated, token_use.
     """
-    email = payload.get("sub") or payload.get("email")
+    email = await _resolve_jwt_user_email(payload)
     jwt_is_admin = payload.get("is_admin", False)
     if not jwt_is_admin:
         user_info = payload.get("user", {})
@@ -2266,6 +2266,31 @@ async def _normalize_jwt_payload(payload: dict[str, Any]) -> dict[str, Any]:
     if scoped_perms:
         user_ctx["scoped_permissions"] = scoped_perms
     return user_ctx
+
+
+async def _resolve_jwt_user_email(payload: dict[str, Any]) -> Optional[str]:
+    """Return the canonical email for a verified ContextForge JWT payload.
+
+    Session JWTs store the user UUID in ``sub``. MCP handlers still key DB and
+    cache lookups by email, so resolve UUID subjects before the transport tries
+    to load the user record.
+    """
+    email_claim = payload.get("email")
+    candidate = email_claim if isinstance(email_claim, str) and email_claim.strip() else payload.get("sub")
+    if not isinstance(candidate, str) or not candidate.strip():
+        return None
+
+    candidate = candidate.strip()
+    try:
+        UUID(candidate)
+    except ValueError:
+        return candidate
+
+    # First-Party
+    from mcpgateway.auth import _get_email_by_id_sync  # pylint: disable=import-outside-toplevel
+
+    resolved = await asyncio.to_thread(_get_email_by_id_sync, candidate)
+    return resolved or candidate
 
 
 @mcp_app.list_tools()
@@ -5086,7 +5111,7 @@ class _StreamableHttpAuthHandler:
             from mcpgateway.cache.auth_cache import CachedAuthContext, get_auth_cache  # pylint: disable=import-outside-toplevel
 
             jti = user_payload.get("jti")
-            user_email = user_payload.get("sub") or user_payload.get("email")
+            user_email = await _resolve_jwt_user_email(user_payload)
             nested_user = user_payload.get("user", {})
             nested_is_admin = nested_user.get("is_admin", False) if isinstance(nested_user, dict) else False
             is_admin = user_payload.get("is_admin", False) or nested_is_admin
