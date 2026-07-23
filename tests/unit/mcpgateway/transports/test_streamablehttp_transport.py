@@ -15386,6 +15386,58 @@ async def test_auth_jwt_scoped_permissions_in_user_context(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_auth_jwt_session_uuid_sub_resolves_user_email(monkeypatch):
+    """Session JWTs with UUID sub should resolve the DB user before transport auth checks."""
+    # Standard
+    import uuid
+
+    # First-Party
+    from mcpgateway.transports.streamablehttp_transport import _StreamableHttpAuthHandler, user_context_var
+
+    user_id = str(uuid.uuid4())
+    user_email = "chat-admin@example.com"
+    jwt_payload = {
+        "sub": user_id,
+        "is_admin": False,
+        "token_use": "session",
+    }
+    user_record = MagicMock()
+    user_record.email = user_email
+    user_record.password_hash = "hash"
+    user_record.full_name = "Chat Admin"
+    user_record.is_admin = False
+    user_record.is_active = True
+    user_record.auth_provider = "local"
+    user_record.password_change_required = False
+    user_record.email_verified_at = None
+    user_record.created_at = None
+    user_record.updated_at = None
+    user_lookup = MagicMock(side_effect=lambda email: user_record if email == user_email else None)
+    resolve_session_teams = AsyncMock(return_value=["team-chat"])
+
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.verify_credentials", AsyncMock(return_value=jwt_payload))
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.settings.auth_cache_enabled", False)
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.settings.auth_cache_batch_queries", False)
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.settings.require_user_in_db", True)
+    monkeypatch.setattr("mcpgateway.auth._get_email_by_id_sync", MagicMock(return_value=user_email))
+    monkeypatch.setattr("mcpgateway.auth._check_token_revoked_sync", MagicMock(return_value=False))
+    monkeypatch.setattr("mcpgateway.auth._get_user_by_email_sync", user_lookup)
+    monkeypatch.setattr("mcpgateway.auth.resolve_session_teams", resolve_session_teams)
+
+    handler = _StreamableHttpAuthHandler(scope={"type": "http", "headers": []}, receive=AsyncMock(), send=AsyncMock())
+
+    result = await handler._auth_jwt(token="fake-token")
+
+    assert result is True
+    user_lookup.assert_called_once_with(user_email)
+    resolve_session_teams.assert_awaited_once_with(jwt_payload, user_email, {"is_admin": False})
+    ctx = user_context_var.get()
+    assert ctx["email"] == user_email
+    assert ctx["teams"] == ["team-chat"]
+    assert ctx["auth_method"] == "jwt"
+
+
+@pytest.mark.asyncio
 async def test_auth_jwt_uses_cached_auth_context_and_cached_teams(monkeypatch):
     """Cached auth context and cached teams should avoid fallback lookups and preserve scoped server ids."""
     # First-Party
