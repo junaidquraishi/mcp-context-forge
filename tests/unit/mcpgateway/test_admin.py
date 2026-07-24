@@ -4810,9 +4810,66 @@ class TestAdminUIRoute:
 
         assert isinstance(response, HTMLResponse)
         assert captured_payload["sub"] == "admin@example.com"
+        assert captured_payload["email"] == "admin@example.com"
         assert captured_payload["jti"]
         mock_csrf_service.generate_csrf_token.assert_called_once_with(user_id="admin@example.com", session_id=captured_payload["jti"])
         assert "mcpgateway_csrf_token=bound-csrf-token" in (response.headers.get("set-cookie") or "")
+
+    @patch.object(ServerService, "list_servers", new_callable=AsyncMock)
+    @patch.object(ToolService, "list_tools", new_callable=AsyncMock)
+    @patch.object(ResourceService, "list_resources", new_callable=AsyncMock)
+    @patch.object(PromptService, "list_prompts", new_callable=AsyncMock)
+    @patch.object(GatewayService, "list_gateways", new_callable=AsyncMock)
+    @patch.object(RootService, "list_roots", new_callable=AsyncMock)
+    async def test_admin_ui_session_jwt_uuid_sub_includes_email_claim(
+        self,
+        mock_roots,
+        mock_gateways,
+        mock_prompts,
+        mock_resources,
+        mock_tools,
+        mock_servers,
+        mock_request,
+        mock_db,
+        monkeypatch,
+    ):
+        """Admin UI session tokens with UUID subjects must still carry email."""
+        mock_servers.return_value = []
+        mock_tools.return_value = ([], None)
+        mock_resources.return_value = []
+        mock_prompts.return_value = []
+        mock_gateways.return_value = []
+        mock_roots.return_value = []
+        mock_request.cookies = {}
+
+        user_id = "550e8400-e29b-41d4-a716-446655440000"
+        mock_db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(id=user_id, email="admin@example.com")
+
+        captured_payload = {}
+
+        async def fake_create_jwt_token(payload):
+            captured_payload.update(payload)
+            return "session-jwt"
+
+        monkeypatch.setattr("mcpgateway.admin.settings.email_auth_enabled", False, raising=False)
+        monkeypatch.setattr("mcpgateway.admin.create_jwt_token", fake_create_jwt_token)
+        monkeypatch.setattr("mcpgateway.admin.set_auth_cookie", MagicMock())
+        mock_csrf_service = MagicMock()
+        mock_csrf_service.generate_csrf_token.return_value = "bound-csrf-token"
+        monkeypatch.setattr("mcpgateway.admin.get_csrf_service", lambda: mock_csrf_service)
+
+        response = await admin_ui(
+            request=mock_request,
+            team_id=None,
+            include_inactive=False,
+            db=mock_db,
+            user={"email": "admin@example.com", "is_admin": True},
+        )
+
+        assert isinstance(response, HTMLResponse)
+        assert captured_payload["sub"] == user_id
+        assert captured_payload["email"] == "admin@example.com"
+        assert captured_payload["token_use"] == "session"
 
     @patch.object(ServerService, "list_servers", new_callable=AsyncMock)
     @patch.object(ToolService, "list_tools", new_callable=AsyncMock)

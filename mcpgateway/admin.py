@@ -4301,6 +4301,7 @@ async def admin_ui(
         now = datetime.now(timezone.utc)
         payload = {
             "sub": sub_claim,
+            "email": admin_email,
             "iss": settings.jwt_issuer,
             "aud": settings.jwt_audience,
             "iat": int(now.timestamp()),
