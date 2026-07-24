@@ -40,7 +40,7 @@ from enum import Enum
 import re
 from typing import Any, assert_never, AsyncGenerator, ContextManager, Dict, Iterable, List, Optional, Pattern, Tuple, Union
 from urllib.parse import urlsplit, urlunsplit
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 # Third-Party
 import anyio
@@ -2218,7 +2218,7 @@ async def _normalize_jwt_payload(payload: dict[str, Any]) -> dict[str, Any]:
     Returns:
         Canonical user context dict with keys email, teams, is_admin, is_authenticated, token_use.
     """
-    email = payload.get("sub") or payload.get("email")
+    email = await _resolve_payload_user_email(payload)
     jwt_is_admin = payload.get("is_admin", False)
     if not jwt_is_admin:
         user_info = payload.get("user", {})
@@ -4896,6 +4896,65 @@ def get_streamable_http_auth_context() -> dict[str, Any]:
     return forwarded
 
 
+async def _resolve_payload_user_email(payload: dict[str, Any]) -> str | None:
+    """Resolve a verified JWT payload to the DB-facing user email."""
+    raw_email = payload.get("email") or payload.get("sub")
+    if not isinstance(raw_email, str) or not raw_email:
+        return None
+
+    try:
+        UUID(raw_email)
+    except ValueError:
+        return raw_email
+
+    # Session tokens issued by the Admin UI use the EmailUser UUID in ``sub``.
+    # Resolve it before any cache key, DB user lookup, or context propagation treats it as an email.
+    from mcpgateway.auth import _get_email_by_id_sync  # pylint: disable=import-outside-toplevel
+
+    try:
+        resolved = await asyncio.to_thread(_get_email_by_id_sync, raw_email)
+    except Exception as exc:  # nosec B110 - downstream DB checks retain existing fail-open/closed behavior
+        logger.warning("MCP user id lookup failed for sub=%s: %s", raw_email, exc)
+        return raw_email
+
+    return resolved or raw_email
+
+
+async def _resolve_oauth_claims_user_email(claims: dict[str, Any]) -> str | None:
+    """Resolve verified OAuth claims to a DB-facing user email."""
+    for claim_name in ("email", "preferred_username"):
+        claim_value = claims.get(claim_name)
+        if isinstance(claim_value, str) and "@" in claim_value:
+            return claim_value.strip().lower()
+
+    subject = claims.get("sub")
+    if not isinstance(subject, str) or not subject:
+        return None
+
+    if "@" in subject:
+        return subject.strip().lower()
+
+    if claims.get("token_use") != "session":  # nosec B105 - JWT claim type marker, not a password
+        return None
+
+    try:
+        UUID(subject)
+    except ValueError:
+        return None
+
+    # Admin UI session tokens use the local EmailUser UUID as ``sub``. Do not
+    # treat that UUID as an email; resolve it through the local user-id mapping.
+    from mcpgateway.auth import _get_email_by_id_sync  # pylint: disable=import-outside-toplevel
+
+    try:
+        resolved = await asyncio.to_thread(_get_email_by_id_sync, subject)
+    except Exception as exc:  # nosec B110 - caller still fails closed when the email cannot be resolved
+        logger.warning("MCP OAuth user id lookup failed for sub=%s: %s", subject, exc)
+        return None
+
+    return resolved.strip().lower() if isinstance(resolved, str) and "@" in resolved else None
+
+
 class _StreamableHttpAuthHandler:
     """Per-request handler that authenticates MCP StreamableHTTP requests.
 
@@ -5086,7 +5145,7 @@ class _StreamableHttpAuthHandler:
             from mcpgateway.cache.auth_cache import CachedAuthContext, get_auth_cache  # pylint: disable=import-outside-toplevel
 
             jti = user_payload.get("jti")
-            user_email = user_payload.get("sub") or user_payload.get("email")
+            user_email = await _resolve_payload_user_email(user_payload)
             nested_user = user_payload.get("user", {})
             nested_is_admin = nested_user.get("is_admin", False) if isinstance(nested_user, dict) else False
             is_admin = user_payload.get("is_admin", False) or nested_is_admin
@@ -5570,13 +5629,11 @@ class _StreamableHttpAuthHandler:
         except Exception:
             logger.warning("Failed to persist learned audience for server %s (caller guard)", server_id, exc_info=True)
 
-        # Resolve user identity from verified claims
-        user_email = claims.get("email") or claims.get("preferred_username") or claims.get("sub")
-        if not user_email or not isinstance(user_email, str) or "@" not in user_email:
+        # Resolve user identity from verified claims.
+        user_email = await _resolve_oauth_claims_user_email(claims)
+        if not user_email:
             await self._send_error(detail="OAuth token missing valid email claim")
             return OAuthAuthResult.FAILED
-
-        user_email = user_email.strip().lower()
 
         # Look up user in ContextForge DB — user must already exist (no auto-creation)
         # First-Party

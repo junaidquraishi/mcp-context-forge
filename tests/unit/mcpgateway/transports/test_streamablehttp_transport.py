@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 import json
+import uuid
 from types import SimpleNamespace
 from typing import List
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -2985,6 +2986,60 @@ async def test_streamable_http_auth_uses_email_field_fallback(monkeypatch):
 
     user_ctx = tr.user_context_var.get()
     assert user_ctx.get("email") == "email_user@example.com"
+
+
+@pytest.mark.asyncio
+async def test_streamable_http_auth_resolves_session_uuid_sub_to_email(monkeypatch):
+    """Admin UI session JWTs store the user UUID in sub and omit the email claim."""
+    user_id = str(uuid.uuid4())
+    resolved_email = "ui-user@example.com"
+    resolved_user = SimpleNamespace(is_active=True, is_admin=False)
+    seen_lookups: list[str] = []
+
+    async def fake_verify(_token):
+        return {
+            "sub": user_id,
+            "token_use": "session",
+            "jti": "session-jti",
+            "is_admin": False,
+        }
+
+    async def fake_resolve_session_teams(_payload, email, _user_info, **kwargs):
+        assert kwargs == {}
+        assert email == resolved_email
+        return []
+
+    def fake_get_user_by_email(email):
+        seen_lookups.append(email)
+        return resolved_user if email == resolved_email else None
+
+    monkeypatch.setattr(tr, "verify_credentials", fake_verify)
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.settings.require_user_in_db", True)
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.settings.platform_admin_email", "admin@example.com")
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.settings.auth_cache_enabled", False)
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.settings.auth_cache_batch_queries", False)
+
+    scope = _make_scope("/servers/1/mcp", headers=[(b"authorization", b"Bearer session-token")])
+    sent = []
+
+    async def send(msg):
+        sent.append(msg)
+
+    with (
+        patch("mcpgateway.auth._check_token_revoked_sync", return_value=False),
+        patch("mcpgateway.auth._get_email_by_id_sync", return_value=resolved_email) as get_email_by_id,
+        patch("mcpgateway.auth._get_user_by_email_sync", side_effect=fake_get_user_by_email),
+        patch("mcpgateway.auth.resolve_session_teams", side_effect=fake_resolve_session_teams),
+    ):
+        result = await streamable_http_auth(scope, None, send)
+
+    assert result is True
+    assert sent == []
+    get_email_by_id.assert_called_once_with(user_id)
+    assert seen_lookups == [resolved_email]
+    user_ctx = tr.user_context_var.get()
+    assert user_ctx.get("email") == resolved_email
+    assert user_ctx.get("token_use") == "session"
 
 
 @pytest.mark.asyncio
@@ -13890,6 +13945,80 @@ async def test_oauth_access_token_context_preserves_exp(monkeypatch):
 
     assert result is tr.OAuthAuthResult.SUCCESS
     assert tr.user_context_var.get()["exp"] == token_exp
+
+
+@pytest.mark.asyncio
+async def test_oauth_access_token_resolves_session_uuid_sub_to_email(monkeypatch):
+    """OAuth routing can still authenticate Admin UI session JWTs with UUID sub."""
+    user_id = str(uuid.uuid4())
+    resolved_email = "ui-user@example.com"
+    mock_server = MagicMock()
+    mock_server.oauth_enabled = True
+    mock_server.oauth_config = {
+        "authorization_servers": ["https://issuer.example.com"],
+        "resource": "https://gateway.example.com/servers/oauth-server/mcp",
+    }
+    mock_db = MagicMock()
+    mock_db.execute.return_value.scalar_one_or_none.return_value = mock_server
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.get_db", _make_fake_get_db(mock_db))
+    monkeypatch.setattr(
+        "mcpgateway.transports.streamablehttp_transport.verify_oauth_access_token",
+        AsyncMock(return_value={"sub": user_id, "token_use": "session", "exp": 1_800_000_000}),
+    )
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport._persist_learned_server_audience", MagicMock())
+
+    mock_user = SimpleNamespace(is_active=True, is_admin=False)
+    get_email_by_id = MagicMock(return_value=resolved_email)
+    get_user_by_email = MagicMock(return_value=mock_user)
+    monkeypatch.setattr("mcpgateway.auth._get_email_by_id_sync", get_email_by_id)
+    monkeypatch.setattr("mcpgateway.auth._get_user_by_email_sync", get_user_by_email)
+    monkeypatch.setattr("mcpgateway.auth._resolve_teams_from_db", AsyncMock(return_value=[]))
+
+    handler = tr._StreamableHttpAuthHandler(scope=_make_scope("/servers/oauth-server/mcp"), receive=AsyncMock(), send=AsyncMock())
+
+    result = await handler._try_oauth_access_token(
+        "oauth-token",
+        {"iss": "https://issuer.example.com"},
+    )
+
+    assert result is tr.OAuthAuthResult.SUCCESS
+    get_email_by_id.assert_called_once_with(user_id)
+    get_user_by_email.assert_called_once_with(resolved_email)
+    assert tr.user_context_var.get()["email"] == resolved_email
+
+
+@pytest.mark.asyncio
+async def test_oauth_access_token_rejects_non_session_uuid_sub_without_email(monkeypatch):
+    """External OAuth UUID subjects are not interpreted as local user emails."""
+    user_id = str(uuid.uuid4())
+    mock_server = MagicMock()
+    mock_server.oauth_enabled = True
+    mock_server.oauth_config = {
+        "authorization_servers": ["https://issuer.example.com"],
+        "resource": "https://gateway.example.com/servers/oauth-server/mcp",
+    }
+    mock_db = MagicMock()
+    mock_db.execute.return_value.scalar_one_or_none.return_value = mock_server
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.get_db", _make_fake_get_db(mock_db))
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.verify_oauth_access_token", AsyncMock(return_value={"sub": user_id}))
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport._persist_learned_server_audience", MagicMock())
+
+    get_email_by_id = MagicMock(return_value="ui-user@example.com")
+    get_user_by_email = MagicMock()
+    monkeypatch.setattr("mcpgateway.auth._get_email_by_id_sync", get_email_by_id)
+    monkeypatch.setattr("mcpgateway.auth._get_user_by_email_sync", get_user_by_email)
+
+    send = AsyncMock()
+    handler = tr._StreamableHttpAuthHandler(scope=_make_scope("/servers/oauth-server/mcp"), receive=AsyncMock(), send=send)
+
+    result = await handler._try_oauth_access_token(
+        "oauth-token",
+        {"iss": "https://issuer.example.com"},
+    )
+
+    assert result is tr.OAuthAuthResult.FAILED
+    get_email_by_id.assert_not_called()
+    get_user_by_email.assert_not_called()
 
 
 @pytest.mark.asyncio
