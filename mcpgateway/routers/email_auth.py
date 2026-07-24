@@ -147,6 +147,7 @@ async def create_access_token(user: EmailUser, token_scopes: Optional[dict] = No
     payload = {
         # Standard JWT claims
         "sub": str(user.id),
+        "email": str(user.email),
         "iss": settings.jwt_issuer,
         "aud": settings.jwt_audience,
         "iat": issued_at,

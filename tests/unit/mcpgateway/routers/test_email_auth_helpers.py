@@ -52,6 +52,8 @@ async def test_create_access_token_payload(monkeypatch: pytest.MonkeyPatch):
     token, expires = await email_auth.create_access_token(user)
 
     assert token == "token"
+    assert captured.get("sub") == user.id
+    assert captured.get("email") == user.email
     assert captured.get("token_use") == "session"
     assert "teams" not in captured  # Session tokens don't embed teams
     assert "namespaces" not in captured  # Namespaces removed

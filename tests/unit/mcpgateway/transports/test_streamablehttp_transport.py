@@ -13225,6 +13225,64 @@ async def test_normalize_jwt_payload_session_token_non_admin():
 
 
 @pytest.mark.asyncio
+async def test_normalize_jwt_payload_session_token_uuid_sub(monkeypatch):
+    """Session token UUID subjects normalize to the user's email."""
+    # First-Party
+    from mcpgateway.transports.streamablehttp_transport import _normalize_jwt_payload
+
+    user_id = "550e8400-e29b-41d4-a716-446655440000"
+    user_email = "chat-user@example.com"
+    raw = {"sub": user_id, "token_use": "session"}
+
+    class FakeSession:
+        def __enter__(self):
+            return object()
+
+        def __exit__(self, exc_type, exc, traceback):
+            return False
+
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.SessionLocal", lambda: FakeSession())
+    monkeypatch.setattr("mcpgateway.auth._get_email_by_id_sync", MagicMock(return_value=user_email))
+    monkeypatch.setattr("mcpgateway.utils.admin_check.is_user_admin", lambda _db, _email: False)
+
+    resolve_session_teams = AsyncMock(return_value=["team-a"])
+    with patch("mcpgateway.auth.resolve_session_teams", resolve_session_teams):
+        result = await _normalize_jwt_payload(raw)
+
+    assert result == {"email": user_email, "teams": ["team-a"], "is_admin": False, "is_authenticated": True, "token_use": "session"}
+    resolve_session_teams.assert_awaited_once_with(raw, user_email, {"is_admin": False})
+
+
+@pytest.mark.asyncio
+async def test_normalize_jwt_payload_session_token_email_claim_precedence(monkeypatch):
+    """Session token email claims take precedence over UUID subjects."""
+    # First-Party
+    from mcpgateway.transports.streamablehttp_transport import _normalize_jwt_payload
+
+    user_id = "550e8400-e29b-41d4-a716-446655440000"
+    user_email = "chat-user@example.com"
+    raw = {"sub": user_id, "email": user_email, "token_use": "session"}
+
+    class FakeSession:
+        def __enter__(self):
+            return object()
+
+        def __exit__(self, exc_type, exc, traceback):
+            return False
+
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.SessionLocal", lambda: FakeSession())
+    monkeypatch.setattr("mcpgateway.auth._get_email_by_id_sync", MagicMock(side_effect=AssertionError("UUID lookup should not run when email is present")))
+    monkeypatch.setattr("mcpgateway.utils.admin_check.is_user_admin", lambda _db, _email: False)
+
+    resolve_session_teams = AsyncMock(return_value=["team-a"])
+    with patch("mcpgateway.auth.resolve_session_teams", resolve_session_teams):
+        result = await _normalize_jwt_payload(raw)
+
+    assert result == {"email": user_email, "teams": ["team-a"], "is_admin": False, "is_authenticated": True, "token_use": "session"}
+    resolve_session_teams.assert_awaited_once_with(raw, user_email, {"is_admin": False})
+
+
+@pytest.mark.asyncio
 async def test_normalize_jwt_payload_nested_is_admin():
     """Nested user.is_admin is detected when top-level is_admin is absent."""
     # First-Party
@@ -15383,6 +15441,51 @@ async def test_auth_jwt_scoped_permissions_in_user_context(monkeypatch):
     assert ctx["scoped_permissions"] == ["tools.read", "tools.execute", "servers.use"]
     assert ctx["email"] == "user@example.com"
     assert ctx["auth_method"] == "jwt"
+
+
+@pytest.mark.asyncio
+async def test_auth_jwt_session_token_resolves_uuid_sub_to_email(monkeypatch):
+    """Session JWT UUID subjects should resolve to email before MCP DB lookups."""
+    # First-Party
+    from mcpgateway.transports.streamablehttp_transport import _StreamableHttpAuthHandler, user_context_var
+
+    user_id = "550e8400-e29b-41d4-a716-446655440000"
+    user_email = "chat-user@example.com"
+    jwt_payload = {"sub": user_id, "token_use": "session", "jti": "session-jti"}
+
+    user_record = MagicMock()
+    user_record.email = user_email
+    user_record.password_hash = "hash"
+    user_record.full_name = "Chat User"
+    user_record.is_admin = False
+    user_record.is_active = True
+    user_record.auth_provider = "local"
+    user_record.password_change_required = False
+    user_record.email_verified_at = None
+    user_record.created_at = None
+    user_record.updated_at = None
+
+    get_user_by_email = MagicMock(side_effect=lambda email: user_record if email == user_email else None)
+    resolve_session_teams = AsyncMock(return_value=["team-a"])
+
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.verify_credentials", AsyncMock(return_value=jwt_payload))
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.settings.auth_cache_enabled", False)
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.settings.auth_cache_batch_queries", False)
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.settings.require_user_in_db", True)
+    monkeypatch.setattr("mcpgateway.auth._get_email_by_id_sync", MagicMock(return_value=user_email))
+    monkeypatch.setattr("mcpgateway.auth._check_token_revoked_sync", MagicMock(return_value=False))
+    monkeypatch.setattr("mcpgateway.auth._get_user_by_email_sync", get_user_by_email)
+    monkeypatch.setattr("mcpgateway.auth.resolve_session_teams", resolve_session_teams)
+
+    handler = _StreamableHttpAuthHandler(scope={"type": "http", "headers": []}, receive=AsyncMock(), send=AsyncMock())
+
+    assert await handler._auth_jwt(token="session-token") is True
+
+    ctx = user_context_var.get()
+    assert ctx["email"] == user_email
+    assert ctx["teams"] == ["team-a"]
+    assert get_user_by_email.call_args.args == (user_email,)
+    resolve_session_teams.assert_awaited_once_with(jwt_payload, user_email, {"is_admin": False})
 
 
 @pytest.mark.asyncio
